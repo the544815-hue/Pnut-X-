@@ -31,8 +31,14 @@ struct MessengerApp: App {
     var body: some Scene {
         WindowGroup {
             Group {
-                if store.session == nil || store.adding { LoginView() } else { MainView().id(store.myID) }
+                if store.session == nil || store.adding {
+                    LoginView().transition(.move(edge: .bottom).combined(with: .opacity))
+                } else {
+                    MainView().id(store.myID).transition(.scale(scale: 0.85).combined(with: .opacity))
+                }
             }
+            .animation(.spring(response: 0.5, dampingFraction: 0.8), value: store.myID)
+            .animation(.spring(response: 0.5, dampingFraction: 0.8), value: store.adding)
             .environmentObject(store)
             .tint(tgBlue)
             .preferredColorScheme(.light)
@@ -43,6 +49,30 @@ struct MessengerApp: App {
     }
 }
 
+struct Bounce: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.92 : 1)
+            .animation(.spring(response: 0.3, dampingFraction: 0.45), value: configuration.isPressed)
+    }
+}
+
+struct Appear: ViewModifier {
+    @State var shown = false
+    func body(content: Content) -> some View {
+        content.opacity(shown ? 1 : 0).offset(x: shown ? 0 : 60)
+            .onAppear { withAnimation(.spring(response: 0.5, dampingFraction: 0.7)) { shown = true } }
+    }
+}
+
+struct Pop: ViewModifier {
+    @State var shown = false
+    func body(content: Content) -> some View {
+        content.scaleEffect(shown ? 1 : 0.2).rotationEffect(.degrees(shown ? 0 : -40))
+            .onAppear { withAnimation(.spring(response: 0.55, dampingFraction: 0.55)) { shown = true } }
+    }
+}
+
 struct LoginView: View {
     @EnvironmentObject var store: Store
     @State var isNew = true
@@ -50,25 +80,45 @@ struct LoginView: View {
     @State var password = ""
     @State var busy = false
 
+    @State var float = false
+    var off: Bool { busy || first.isEmpty || password.count < 6 }
+
     var body: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "paperplane.circle.fill").font(.system(size: 96)).foregroundColor(tgBlue)
-            Picker("", selection: $isNew) {
-                Text("Регистрация").tag(true)
-                Text("Вход по ID").tag(false)
+        ZStack {
+            Circle().fill(tgBlue.opacity(0.18)).frame(width: 280).blur(radius: 50)
+                .offset(x: float ? 120 : -120, y: float ? -280 : -200)
+            Circle().fill(Color.purple.opacity(0.12)).frame(width: 260).blur(radius: 50)
+                .offset(x: float ? -130 : 130, y: float ? 260 : 330)
+            VStack(spacing: 16) {
+                Image(systemName: "paperplane.circle.fill").font(.system(size: 104)).foregroundColor(tgBlue)
+                    .offset(y: float ? -12 : 6)
+                    .rotationEffect(.degrees(float ? 8 : -8))
+                    .shadow(color: tgBlue.opacity(0.4), radius: float ? 24 : 8, y: 10)
+                Picker("", selection: $isNew.animation(.spring())) {
+                    Text("Регистрация").tag(true)
+                    Text("Вход по ID").tag(false)
+                }
+                .pickerStyle(.segmented)
+                TextField(isNew ? "Ваше имя" : "ID", text: $first)
+                    .keyboardType(isNew ? .default : .numberPad).field()
+                SecureField("Пароль (от 6 символов)", text: $password).field()
+                Button { Task { await go() } } label: {
+                    Group {
+                        if busy { ProgressView().tint(.white) }
+                        else { Text(isNew ? "Создать аккаунт" : "Войти").bold() }
+                    }
+                    .frame(maxWidth: .infinity).padding().foregroundColor(.white)
+                    .background(LinearGradient(colors: [tgBlue, .cyan], startPoint: .leading, endPoint: .trailing),
+                                in: RoundedRectangle(cornerRadius: 14))
+                }
+                .buttonStyle(Bounce())
+                .disabled(off).opacity(off ? 0.5 : 1)
+                .animation(.easeInOut, value: off)
+                if store.adding { Button("Отмена") { store.adding = false } }
             }
-            .pickerStyle(.segmented)
-            TextField(isNew ? "Ваше имя" : "ID", text: $first)
-                .keyboardType(isNew ? .default : .numberPad).field()
-            SecureField("Пароль (от 8 символов)", text: $password).field()
-            Button { Task { await go() } } label: {
-                Text(isNew ? "Создать аккаунт" : "Войти").bold().frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.borderedProminent).controlSize(.large)
-            .disabled(busy || first.isEmpty || password.count < 8)
-            if store.adding { Button("Отмена") { store.adding = false } }
+            .padding(28)
         }
-        .padding(28)
+        .onAppear { withAnimation(.easeInOut(duration: 2).repeatForever(autoreverses: true)) { float = true } }
         .onChange(of: isNew) { _ in first = "" }
     }
 
@@ -137,7 +187,7 @@ struct ChatList: View {
         List(store.chats) { chat in
             NavigationLink { ChatView(peer: chat.peer.id) } label: {
                 HStack(spacing: 12) {
-                    Avatar(name: chat.peer.name)
+                    Avatar(name: chat.peer.name).modifier(Pop())
                     VStack(alignment: .leading, spacing: 3) {
                         HStack {
                             NameLine(p: chat.peer)
@@ -147,9 +197,11 @@ struct ChatList: View {
                         Text(chat.last.photo == nil ? chat.last.body : "Фото").font(.subheadline).foregroundColor(.gray).lineLimit(2)
                     }
                 }
+                .modifier(Appear())
             }
         }
         .listStyle(.plain)
+        .animation(.spring(), value: store.messages)
         .overlay {
             if store.chats.isEmpty {
                 Text("Напишите кому-нибудь из вкладки «Контакты»")
@@ -171,13 +223,14 @@ struct PeopleList<D: View>: View {
         List(store.search(query)) { p in
             NavigationLink { dest(p.id) } label: {
                 HStack(spacing: 12) {
-                    Avatar(name: p.name, size: 44)
+                    Avatar(name: p.name, size: 44).modifier(Pop())
                     VStack(alignment: .leading) {
                         NameLine(p: p)
-                        Text("ID " + String(p.pid)).font(.caption).foregroundColor(.gray)
+                        Text("ID " + p.code).font(.caption).foregroundColor(.gray)
                     }
                     if p.banned { Spacer(); Text("бан").foregroundColor(.red) }
                 }
+                .modifier(Appear())
             }
         }
         .listStyle(.plain)
@@ -202,9 +255,10 @@ struct ChatView: View {
                     Color.clear.frame(height: 1).id("end")
                 }
                 .padding(10)
+                .animation(.spring(response: 0.35, dampingFraction: 0.65), value: list)
             }
             .onAppear { proxy.scrollTo("end") }
-            .onChange(of: list.last?.id) { _ in proxy.scrollTo("end") }
+            .onChange(of: list.last?.id) { _ in withAnimation(.spring()) { proxy.scrollTo("end") } }
         }
         .safeAreaInset(edge: .bottom) {
             HStack(alignment: .bottom) {
@@ -217,8 +271,11 @@ struct ChatView: View {
                     .background(Color(.systemGray6), in: RoundedRectangle(cornerRadius: 18))
                 Button { send() } label: {
                     Image(systemName: "arrow.up.circle.fill").font(.system(size: 32))
+                        .rotationEffect(.degrees(empty ? -90 : 0))
+                        .scaleEffect(empty ? 0.8 : 1.15)
+                        .animation(.spring(response: 0.3, dampingFraction: 0.45), value: empty)
                 }
-                .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(empty)
             }
             .padding(8).background(.bar)
         }
@@ -240,7 +297,10 @@ struct ChatView: View {
         }
     }
 
+    var empty: Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
     func send() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         text = ""
         Task {
@@ -274,6 +334,7 @@ struct ChatView: View {
             }
             if !mine { Spacer(minLength: 60) }
         }
+        .transition(.scale(scale: 0.3, anchor: mine ? .bottomTrailing : .bottomLeading).combined(with: .opacity))
     }
 }
 
@@ -291,9 +352,9 @@ struct ProfileView: View {
             let canEdit = me.isStaff && (boss || p.role != "owner")
             List {
                 VStack(spacing: 8) {
-                    Avatar(name: p.name, size: 100)
+                    Avatar(name: p.name, size: 100).modifier(Pop())
                     NameLine(p: p)
-                    Text("ID " + String(p.pid)).textSelection(.enabled)
+                    Text("ID " + p.code).textSelection(.enabled)
                     Text(roleName(p)).foregroundColor(.gray)
                 }
                 .frame(maxWidth: .infinity)
@@ -313,10 +374,8 @@ struct ProfileView: View {
                     Section("ID и пароль") {
                         TextField("Новый ID", text: $newID).keyboardType(.numberPad)
                         Button("Сменить ID") { mod("setid", newID); newID = "" }.disabled(newID.isEmpty)
-                        if p.id != me.id {
-                            SecureField("Новый пароль", text: $newPass)
-                            Button("Сменить пароль") { mod("password", newPass); newPass = "" }.disabled(newPass.count < 8)
-                        }
+                        SecureField("Новый пароль", text: $newPass)
+                        Button("Сменить пароль") { mod("password", newPass); newPass = "" }.disabled(newPass.count < 6)
                     }
                 }
                 if me.isStaff && p.id != me.id && p.role != "owner" {
@@ -379,7 +438,7 @@ struct SettingsView: View {
                         Avatar(name: me.name, size: 64)
                         VStack(alignment: .leading) {
                             NameLine(p: me)
-                            Text("ID " + String(me.pid)).foregroundColor(.gray)
+                            Text("ID " + me.code).foregroundColor(.gray)
                         }
                     }
                 }
@@ -417,14 +476,14 @@ struct SettingsView: View {
                     Section("Создать аккаунт") {
                         TextField("Имя", text: $newName)
                         TextField("ID (пусто = случайный)", text: $newID).keyboardType(.numberPad)
-                        SecureField("Пароль (от 8 символов)", text: $newPass)
+                        SecureField("Пароль (от 6 символов)", text: $newPass)
                         Button("Создать") {
                             Task {
                                 let ok = await store.createAccount(newName, newPass, newID)
                                 if ok { newName = ""; newID = ""; newPass = "" }
                             }
                         }
-                        .disabled(newName.isEmpty || newPass.count < 8)
+                        .disabled(newName.isEmpty || newPass.count < 6)
                     }
                     Section("Объявление всем") {
                         TextField("Текст", text: $news, axis: .vertical)
