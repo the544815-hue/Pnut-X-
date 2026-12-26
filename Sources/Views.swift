@@ -1,4 +1,27 @@
 import SwiftUI
+import PhotosUI
+
+struct Badge: Identifiable {
+    let id: String
+    let title: String
+    let icon: String
+    let color: Color
+}
+
+let allBadges: [Badge] = [
+    Badge(id: "creator", title: "Создатель", icon: "bolt.shield.fill", color: .orange),
+    Badge(id: "verified", title: "Проверен", icon: "checkmark.seal.fill", color: .blue),
+    Badge(id: "star", title: "Звезда", icon: "star.fill", color: .yellow),
+    Badge(id: "premium", title: "Премиум", icon: "diamond.fill", color: .purple),
+    Badge(id: "fire", title: "Топ", icon: "flame.fill", color: .red),
+    Badge(id: "dev", title: "Разработчик", icon: "hammer.fill", color: .gray)
+]
+
+extension View {
+    func field() -> some View {
+        padding().background(Color(.systemGray6), in: RoundedRectangle(cornerRadius: 12))
+    }
+}
 
 let tgBlue = Color(red: 0.2, green: 0.56, blue: 0.93)
 
@@ -8,7 +31,7 @@ struct MessengerApp: App {
     var body: some Scene {
         WindowGroup {
             Group {
-                if store.session == nil { LoginView() } else { MainView() }
+                if store.session == nil || store.adding { LoginView() } else { MainView().id(store.myID) }
             }
             .environmentObject(store)
             .tint(tgBlue)
@@ -22,41 +45,36 @@ struct MessengerApp: App {
 
 struct LoginView: View {
     @EnvironmentObject var store: Store
-    @State var email = ""
-    @State var code = ""
-    @State var sent = false
+    @State var isNew = true
+    @State var first = ""
+    @State var password = ""
     @State var busy = false
 
     var body: some View {
-        VStack(spacing: 18) {
+        VStack(spacing: 16) {
             Image(systemName: "paperplane.circle.fill").font(.system(size: 96)).foregroundColor(tgBlue)
-            Text(sent ? "Код отправлен на \(email)" : "Вход по почте")
-                .font(.title3.bold()).multilineTextAlignment(.center)
-            Group {
-                if sent {
-                    TextField("Код из письма", text: $code)
-                        .keyboardType(.numberPad).textContentType(.oneTimeCode)
-                } else {
-                    TextField("Email", text: $email)
-                        .keyboardType(.emailAddress).textInputAutocapitalization(.never).autocorrectionDisabled()
-                }
+            Picker("", selection: $isNew) {
+                Text("Регистрация").tag(true)
+                Text("Вход по ID").tag(false)
             }
-            .padding()
-            .background(Color(.systemGray6), in: RoundedRectangle(cornerRadius: 12))
-            Button { Task { await next() } } label: {
-                Text(sent ? "Войти" : "Получить код").bold().frame(maxWidth: .infinity)
+            .pickerStyle(.segmented)
+            TextField(isNew ? "Ваше имя" : "ID", text: $first)
+                .keyboardType(isNew ? .default : .numberPad).field()
+            SecureField("Пароль (от 8 символов)", text: $password).field()
+            Button { Task { await go() } } label: {
+                Text(isNew ? "Создать аккаунт" : "Войти").bold().frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent).controlSize(.large)
-            .disabled(busy || (sent ? code.count < 6 : !email.contains("@")))
-            if sent { Button("Изменить почту") { sent = false; code = "" } }
+            .disabled(busy || first.isEmpty || password.count < 8)
+            if store.adding { Button("Отмена") { store.adding = false } }
         }
         .padding(28)
+        .onChange(of: isNew) { _ in first = "" }
     }
 
-    func next() async {
+    func go() async {
         busy = true
-        let mail = email.trimmingCharacters(in: .whitespaces).lowercased()
-        if sent { await store.verify(mail, code) } else { sent = await store.sendCode(mail) }
+        if isNew { await store.register(first, password) } else { await store.login(first, password) }
         busy = false
     }
 }
@@ -99,10 +117,17 @@ struct NameLine: View {
     var body: some View {
         HStack(spacing: 4) {
             Text(p.name).font(.headline).lineLimit(1)
-            if p.role == "owner" { Text("👑") }
-            if p.role == "admin" { Text("🛡️") }
-            ForEach(p.badges, id: \.self) { Text($0.split(separator: " ").first.map(String.init) ?? "") }
+            if p.role == "admin" { Image(systemName: "shield.fill").foregroundColor(.green) }
+            ForEach(allBadges.filter { p.badges.contains($0.id) }) { b in
+                Image(systemName: b.icon).foregroundColor(b.color)
+            }
+            if !p.tag.isEmpty {
+                Text(p.tag).font(.caption2.bold()).foregroundColor(tgBlue)
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(tgBlue.opacity(0.12), in: Capsule())
+            }
         }
+        .imageScale(.small)
     }
 }
 
@@ -119,7 +144,7 @@ struct ChatList: View {
                             Spacer()
                             Text(chat.last.time).font(.caption).foregroundColor(.gray)
                         }
-                        Text(chat.last.body).font(.subheadline).foregroundColor(.gray).lineLimit(2)
+                        Text(chat.last.photo == nil ? chat.last.body : "Фото").font(.subheadline).foregroundColor(.gray).lineLimit(2)
                     }
                 }
             }
@@ -143,17 +168,20 @@ struct PeopleList<D: View>: View {
     @ViewBuilder let dest: (String) -> D
 
     var body: some View {
-        List(store.profiles.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }) { p in
+        List(store.search(query)) { p in
             NavigationLink { dest(p.id) } label: {
                 HStack(spacing: 12) {
                     Avatar(name: p.name, size: 44)
-                    NameLine(p: p)
+                    VStack(alignment: .leading) {
+                        NameLine(p: p)
+                        Text("ID " + String(p.pid)).font(.caption).foregroundColor(.gray)
+                    }
                     if p.banned { Spacer(); Text("бан").foregroundColor(.red) }
                 }
             }
         }
         .listStyle(.plain)
-        .searchable(text: $query, prompt: "Поиск")
+        .searchable(text: $query, prompt: "Имя, тег или ID")
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -163,6 +191,7 @@ struct ChatView: View {
     @EnvironmentObject var store: Store
     let peer: String
     @State var text = ""
+    @State var photo: PhotosPickerItem?
 
     var body: some View {
         let list = store.thread(peer)
@@ -179,6 +208,9 @@ struct ChatView: View {
         }
         .safeAreaInset(edge: .bottom) {
             HStack(alignment: .bottom) {
+                PhotosPicker(selection: $photo, matching: .images) {
+                    Image(systemName: "paperclip").font(.system(size: 22)).frame(height: 36)
+                }
                 TextField("Сообщение", text: $text, axis: .vertical)
                     .lineLimit(1...5)
                     .padding(.horizontal, 14).padding(.vertical, 8)
@@ -189,6 +221,13 @@ struct ChatView: View {
                 .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .padding(8).background(.bar)
+        }
+        .onChange(of: photo) { item in
+            guard let item else { return }
+            photo = nil
+            Task {
+                if let d = try? await item.loadTransferable(type: Data.self) { await store.sendPhoto(d, to: peer) }
+            }
         }
         .toolbar(.hidden, for: .tabBar)
         .navigationBarTitleDisplayMode(.inline)
@@ -215,7 +254,13 @@ struct ChatView: View {
         return HStack {
             if mine { Spacer(minLength: 60) }
             VStack(alignment: .trailing, spacing: 2) {
-                Text(m.body)
+                if let path = m.photo {
+                    AsyncImage(url: URL(string: Config.url + "/storage/v1/object/public/media/" + path)) { img in
+                        img.resizable().scaledToFit()
+                    } placeholder: { ProgressView() }
+                    .frame(maxWidth: 220, maxHeight: 280)
+                }
+                if !m.body.isEmpty { Text(m.body) }
                 Text(m.time).font(.caption2).opacity(0.6)
             }
             .padding(.horizontal, 12).padding(.vertical, 7)
@@ -235,60 +280,80 @@ struct ChatView: View {
 struct ProfileView: View {
     @EnvironmentObject var store: Store
     let id: String
-    @State var custom = ""
+    @State var tag = ""
+    @State var newID = ""
+    @State var newPass = ""
     @State var confirmWipe = false
-    let presets = ["✅ Проверен", "⭐ Звезда", "💎 Премиум", "🔥 Топ", "🛠️ Разработчик"]
 
     var body: some View {
         if let p = store.profile(id), let me = store.me {
-            let canEdit = me.isStaff && (me.role == "owner" || p.role != "owner")
+            let boss = me.role == "owner"
+            let canEdit = me.isStaff && (boss || p.role != "owner")
             List {
                 VStack(spacing: 8) {
                     Avatar(name: p.name, size: 100)
                     NameLine(p: p)
-                    Text(p.role == "owner" ? "Владелец" : p.role == "admin" ? "Администратор" : "Пользователь")
-                        .foregroundColor(.gray)
+                    Text("ID " + String(p.pid)).textSelection(.enabled)
+                    Text(roleName(p)).foregroundColor(.gray)
                 }
                 .frame(maxWidth: .infinity)
-
-                if !p.badges.isEmpty {
-                    Section("Бейджи") {
-                        ForEach(p.badges, id: \.self) { b in
-                            HStack {
-                                Text(b)
-                                Spacer()
-                                if canEdit {
-                                    Button("Убрать", role: .destructive) { mod("badge_remove", b) }.buttonStyle(.borderless)
-                                }
-                            }
+                if p.id != me.id { NavigationLink("Написать сообщение") { ChatView(peer: p.id) } }
+                if canEdit {
+                    Section("Значки") {
+                        ForEach(allBadges.filter { boss || $0.id != "creator" }) { b in
+                            badgeRow(b, has: p.badges.contains(b.id))
                         }
                     }
+                    Section("Тег") {
+                        TextField("Например: tilkayo", text: $tag)
+                        Button("Сохранить тег") { mod("tag", tag) }
+                    }
                 }
-                if canEdit {
-                    Section("Выдать бейдж") {
-                        ForEach(presets, id: \.self) { b in Button(b) { mod("badge_add", b) } }
-                        TextField("Свой: эмодзи и название", text: $custom)
-                        Button("Выдать свой") { mod("badge_add", custom); custom = "" }.disabled(custom.isEmpty)
+                if boss {
+                    Section("ID и пароль") {
+                        TextField("Новый ID", text: $newID).keyboardType(.numberPad)
+                        Button("Сменить ID") { mod("setid", newID); newID = "" }.disabled(newID.isEmpty)
+                        if p.id != me.id {
+                            SecureField("Новый пароль", text: $newPass)
+                            Button("Сменить пароль") { mod("password", newPass); newPass = "" }.disabled(newPass.count < 8)
+                        }
                     }
                 }
                 if me.isStaff && p.id != me.id && p.role != "owner" {
                     Section("Управление") {
-                        if me.role == "owner" {
+                        if boss {
                             Button(p.role == "admin" ? "Снять админа" : "Сделать админом") {
                                 mod(p.role == "admin" ? "unadmin" : "admin")
                             }
                             Button("Удалить все его сообщения", role: .destructive) { confirmWipe = true }
                         }
-                        if me.role == "owner" || p.role == "user" {
-                            Button(p.banned ? "Разбанить" : "Забанить", role: .destructive) {
+                        if boss || p.role == "user" {
+                            Button(p.banned ? "Разблокировать" : "Заблокировать", role: .destructive) {
                                 mod(p.banned ? "unban" : "ban")
                             }
                         }
                     }
                 }
             }
+            .onAppear { tag = p.tag }
             .confirmationDialog("Удалить все сообщения?", isPresented: $confirmWipe, titleVisibility: .visible) {
                 Button("Удалить", role: .destructive) { mod("wipe") }
+            }
+        }
+    }
+
+    func roleName(_ p: Profile) -> String {
+        if p.role == "owner" { return "Владелец" }
+        return p.role == "admin" ? "Администратор" : "Пользователь"
+    }
+
+    func badgeRow(_ b: Badge, has: Bool) -> some View {
+        Button { mod(has ? "badge_remove" : "badge_add", b.id) } label: {
+            HStack {
+                Image(systemName: b.icon).foregroundColor(b.color).frame(width: 28)
+                Text(b.title).foregroundColor(.primary)
+                Spacer()
+                if has { Image(systemName: "checkmark") }
             }
         }
     }
@@ -302,12 +367,35 @@ struct SettingsView: View {
     @EnvironmentObject var store: Store
     @State var name = ""
     @State var news = ""
+    @State var newName = ""
+    @State var newID = ""
+    @State var newPass = ""
 
     var body: some View {
         List {
             if let me = store.me {
                 NavigationLink { ProfileView(id: me.id) } label: {
-                    HStack(spacing: 12) { Avatar(name: me.name, size: 64); NameLine(p: me) }
+                    HStack(spacing: 12) {
+                        Avatar(name: me.name, size: 64)
+                        VStack(alignment: .leading) {
+                            NameLine(p: me)
+                            Text("ID " + String(me.pid)).foregroundColor(.gray)
+                        }
+                    }
+                }
+                Section("Аккаунты") {
+                    ForEach(store.accounts, id: \.user.id) { a in
+                        Button { store.switchTo(a) } label: {
+                            HStack {
+                                Text(store.profile(a.user.id)?.name ?? "Аккаунт").foregroundColor(.primary)
+                                Spacer()
+                                if a.user.id == me.id { Image(systemName: "checkmark") }
+                            }
+                        }
+                    }
+                    if store.accounts.count < 3 || me.role == "owner" {
+                        Button("Добавить аккаунт") { store.adding = true }
+                    }
                 }
                 Section("Имя") {
                     TextField(me.name, text: $name)
@@ -326,6 +414,18 @@ struct SettingsView: View {
                     }
                 }
                 if me.role == "owner" {
+                    Section("Создать аккаунт") {
+                        TextField("Имя", text: $newName)
+                        TextField("ID (пусто = случайный)", text: $newID).keyboardType(.numberPad)
+                        SecureField("Пароль (от 8 символов)", text: $newPass)
+                        Button("Создать") {
+                            Task {
+                                let ok = await store.createAccount(newName, newPass, newID)
+                                if ok { newName = ""; newID = ""; newPass = "" }
+                            }
+                        }
+                        .disabled(newName.isEmpty || newPass.count < 8)
+                    }
                     Section("Объявление всем") {
                         TextField("Текст", text: $news, axis: .vertical)
                         Button("Отправить всем") {
