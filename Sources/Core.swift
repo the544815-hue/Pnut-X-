@@ -15,6 +15,7 @@ struct Profile: Codable, Identifiable, Hashable {
     var pid: Int
     var tag: String
     var isStaff: Bool { role != "user" }
+    var code: String { String(format: "%06ld", pid) }
 }
 
 struct Message: Codable, Identifiable, Equatable {
@@ -95,7 +96,7 @@ final class Store: ObservableObject {
         let s = q.replacingOccurrences(of: "#", with: "")
         if s.isEmpty { return profiles }
         return profiles.filter {
-            String($0.pid).hasPrefix(s) || $0.name.localizedCaseInsensitiveContains(s) || $0.tag.localizedCaseInsensitiveContains(s)
+            $0.code.hasPrefix(s) || $0.name.localizedCaseInsensitiveContains(s) || $0.tag.localizedCaseInsensitiveContains(s)
         }
     }
 
@@ -155,9 +156,10 @@ final class Store: ObservableObject {
     }
 
     private func signup(_ name: String, _ password: String) async throws -> Session {
-        let mail = "u" + UUID().uuidString.lowercased() + "@pnutx.app"
-        let d = try await call("/auth/v1/signup", "POST", ["email": mail, "password": password, "data": ["name": name]])
-        return try JSONDecoder().decode(Session.self, from: d)
+        let d = try await call("/rest/v1/rpc/signup_user", "POST", ["p_name": name, "p_pass": password])
+        let mail = try JSONDecoder().decode(String.self, from: d)
+        let t = try await call("/auth/v1/token?grant_type=password", "POST", ["email": mail, "password": password])
+        return try JSONDecoder().decode(Session.self, from: t)
     }
 
     func register(_ name: String, _ password: String) async {
