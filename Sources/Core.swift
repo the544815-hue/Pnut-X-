@@ -12,6 +12,8 @@ struct Profile: Codable, Identifiable, Hashable {
     var role: String
     var banned: Bool
     var badges: [String]
+    var pid: Int
+    var tag: String
     var isStaff: Bool { role != "user" }
 }
 
@@ -20,6 +22,7 @@ struct Message: Codable, Identifiable, Equatable {
     let sender: String
     let recipient: String
     let body: String
+    let photo: String?
     let ts: Double
     var time: String { Date(timeIntervalSince1970: ts).formatted(date: .omitted, time: .shortened) }
 }
@@ -41,8 +44,10 @@ struct APIError: LocalizedError { let errorDescription: String? }
 
 @MainActor
 final class Store: ObservableObject {
-    @Published var session: Session? = UserDefaults.standard.data(forKey: "s")
-        .flatMap { try? JSONDecoder().decode(Session.self, from: $0) }
+    @Published var accounts: [Session] = UserDefaults.standard.data(forKey: "a")
+        .flatMap { try? JSONDecoder().decode([Session].self, from: $0) } ?? []
+    @Published var adding = false
+    var session: Session? { accounts.first }
     @Published var profiles: [Profile] = []
     @Published var messages: [Message] = []
     @Published var error: String?
@@ -66,37 +71,58 @@ final class Store: ObservableObject {
         }.reversed()
     }
 
-    private func save(_ s: Session?) {
-        session = s
-        UserDefaults.standard.set(try? JSONEncoder().encode(s), forKey: "s")
+    private func persist() {
+        UserDefaults.standard.set(try? JSONEncoder().encode(accounts), forKey: "a")
     }
+
+    private func enter(_ s: Session) {
+        messages = []
+        accounts.removeAll { $0.user.id == s.user.id }
+        accounts.insert(s, at: 0)
+        adding = false
+        persist()
+    }
+
+    func switchTo(_ s: Session) { enter(s) }
 
     func logout() {
-        save(nil)
-        profiles = []
+        if !accounts.isEmpty { accounts.removeFirst() }
         messages = []
+        persist()
     }
 
-    private func call(_ path: String, _ method: String = "GET", _ body: [String: Any]? = nil, retry: Bool = true) async throws -> Data {
+    func search(_ q: String) -> [Profile] {
+        let s = q.replacingOccurrences(of: "#", with: "")
+        if s.isEmpty { return profiles }
+        return profiles.filter {
+            String($0.pid).hasPrefix(s) || $0.name.localizedCaseInsensitiveContains(s) || $0.tag.localizedCaseInsensitiveContains(s)
+        }
+    }
+
+    private func call(_ path: String, _ method: String = "GET", _ body: [String: Any]? = nil, raw: Data? = nil, retry: Bool = true) async throws -> Data {
         guard let url = URL(string: Config.url + path) else { throw APIError(errorDescription: "Проверьте Config.url") }
         var r = URLRequest(url: url)
         r.httpMethod = method
+        let used = session
         r.setValue(Config.key, forHTTPHeaderField: "apikey")
-        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        r.setValue(raw == nil ? "application/json" : "image/jpeg", forHTTPHeaderField: "Content-Type")
         let isAuth = path.hasPrefix("/auth/")
-        if !isAuth, let t = session?.access_token { r.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization") }
+        if !isAuth, let t = used?.access_token { r.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization") }
         if let body { r.httpBody = try JSONSerialization.data(withJSONObject: body) }
+        if let raw { r.httpBody = raw }
         let (data, resp) = try await URLSession.shared.data(for: r)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        if code == 401, retry, !isAuth, let s = session {
+        if code == 401, retry, !isAuth, let s = used {
             do {
                 let d = try await call("/auth/v1/token?grant_type=refresh_token", "POST", ["refresh_token": s.refresh_token])
-                save(try JSONDecoder().decode(Session.self, from: d))
+                let new = try JSONDecoder().decode(Session.self, from: d)
+                if let i = accounts.firstIndex(where: { $0.user.id == s.user.id }) { accounts[i] = new; persist() }
             } catch let e as APIError {
-                logout()
+                accounts.removeAll { $0.user.id == s.user.id }
+                persist()
                 throw e
             }
-            return try await call(path, method, body, retry: false)
+            return try await call(path, method, body, raw: raw, retry: false)
         }
         guard (200..<300).contains(code) else {
             let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
@@ -111,8 +137,9 @@ final class Store: ObservableObject {
     }
 
     func load() async {
+        let id = myID
         if let p: [Profile] = try? await get("profiles?select=*&order=name&limit=1000"), p != profiles { profiles = p }
-        if let m: [Message] = try? await get("messages?select=*&order=id.desc&limit=1000"), m != messages { messages = m }
+        if let m: [Message] = try? await get("messages?select=*&order=id.desc&limit=1000"), id == myID, m != messages { messages = m }
     }
 
     @discardableResult
@@ -127,12 +154,41 @@ final class Store: ObservableObject {
         }
     }
 
-    private let ownerEmail = "the544815@gmail.com"
+    private func signup(_ name: String, _ password: String) async throws -> Session {
+        let mail = "u" + UUID().uuidString.lowercased() + "@pnutx.app"
+        let d = try await call("/auth/v1/signup", "POST", ["email": mail, "password": password, "data": ["name": name]])
+        return try JSONDecoder().decode(Session.self, from: d)
+    }
 
-    func sendCode(_ email: String) async -> Bool {
-        if email == ownerEmail { return true }
+    func register(_ name: String, _ password: String) async {
         do {
-            _ = try await call("/auth/v1/otp", "POST", ["email": email, "create_user": true])
+            let s = try await signup(name, password)
+            enter(s)
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    func login(_ pid: String, _ password: String) async {
+        do {
+            let d = try await call("/rest/v1/rpc/login_email", "POST", ["p": Int(pid) ?? 0])
+            guard let mail = try? JSONDecoder().decode(String.self, from: d) else {
+                throw APIError(errorDescription: "ID не найден")
+            }
+            let t = try await call("/auth/v1/token?grant_type=password", "POST", ["email": mail, "password": password])
+            enter(try JSONDecoder().decode(Session.self, from: t))
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    func createAccount(_ name: String, _ password: String, _ pid: String) async -> Bool {
+        do {
+            let s = try await signup(name, password)
+            if !pid.isEmpty {
+                _ = try await call("/rest/v1/rpc/moderate", "POST", ["target": s.user.id, "action": "setid", "val": pid])
+            }
+            await load()
             return true
         } catch {
             self.error = error.localizedDescription
@@ -140,15 +196,15 @@ final class Store: ObservableObject {
         }
     }
 
-    func verify(_ email: String, _ code: String) async {
-        let owner = email == ownerEmail
-        let path = owner ? "/auth/v1/token?grant_type=password" : "/auth/v1/verify"
-        let body: [String: Any] = owner
-            ? ["email": email, "password": code]
-            : ["type": "email", "email": email, "token": code]
+    func sendPhoto(_ data: Data, to peer: String) async {
+        guard let img = UIImage(data: data) else { return }
+        let k = min(1, 1280 / max(img.size.width, img.size.height))
+        let size = CGSize(width: img.size.width * k, height: img.size.height * k)
+        guard let jpg = img.preparingThumbnail(of: size)?.jpegData(compressionQuality: 0.7) else { return }
+        let path = "\(myID)/\(UUID().uuidString).jpg"
         do {
-            let d = try await call(path, "POST", body)
-            save(try JSONDecoder().decode(Session.self, from: d))
+            _ = try await call("/storage/v1/object/media/" + path, "POST", raw: jpg)
+            await act("messages", "POST", ["recipient": peer, "photo": path])
         } catch {
             self.error = error.localizedDescription
         }
