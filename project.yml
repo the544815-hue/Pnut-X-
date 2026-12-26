@@ -1,0 +1,19 @@
+name: Messenger
+targets:
+  Messenger:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources: [Sources]
+    scheme: {}
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Мессенджер
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.the544815.messenger
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "5.0"
